@@ -1002,7 +1002,25 @@ def find_stub_free_ends(segments: List[Segment], pads: List[Pad],
         return any(abs(x - px) < tolerance and abs(y - py) < tolerance
                    for px, py in pad_positions)
 
+    # A layer change is a joint, not a tip: an end that meets an end of
+    # this group on ANOTHER layer is where the copper carries on through a via
+    # (a BGA dog-bone: pad -> F.Cu -> via -> inner escape stub). Per-layer
+    # clustering saw the via end of each leg as degree 1, so the via was
+    # reported as a free end beside the stub's real tip; on a pair it sorted
+    # first, route_diff took the via on F.Cu as the terminal, and the solo
+    # source switch then moved the dog-bone onto the stub layer and dropped a
+    # via into the ball. Cluster once more with the layer ignored.
+    flat_roots = cluster_coincident_points([(x, y, '') for x, y, _l in points],
+                                           coincidence_tol)
+    layers_at: Dict[int, set] = defaultdict(set)
+    for pi, r in enumerate(flat_roots):
+        layers_at[r].add(points[pi][2])
+
+    def _joint(pi):
+        return len(layers_at[flat_roots[pi]]) > 1
+
     free_ends = []
+    joints = []
     for r, pis in members.items():
         seg_hits: Dict[int, int] = defaultdict(int)
         for pi in pis:
@@ -1018,12 +1036,13 @@ def find_stub_free_ends(segments: List[Segment], pads: List[Pad],
             # so two equidistant members were resolved by iteration order --
             # i.e. by the order segments happen to sit in the board. Fold the
             # point itself into the key so the winner is geometric.
-            x, y, layer = max((points[pi] for pi in pis),
-                              key=lambda p: ((p[0]-far[0])**2 + (p[1]-far[1])**2,
-                                             p[0], p[1], p[2]))
+            tip = max(pis, key=lambda pi: (
+                (points[pi][0]-far[0])**2 + (points[pi][1]-far[1])**2,
+                points[pi][0], points[pi][1], points[pi][2]))
+            x, y, layer = points[tip]
             if not _near_pad(x, y):
-                free_ends.append((round(x, POSITION_DECIMALS),
-                                  round(y, POSITION_DECIMALS), layer))
+                (joints if _joint(tip) else free_ends).append(
+                    (round(x, POSITION_DECIMALS), round(y, POSITION_DECIMALS), layer))
         elif not open_segs and len(members) == 1:
             # The whole group is one sub-tolerance blob: report its raw
             # endpoints (old semantics) rather than nothing.
@@ -1033,7 +1052,12 @@ def find_stub_free_ends(segments: List[Segment], pads: List[Pad],
                 key = (round(x, POSITION_DECIMALS), round(y, POSITION_DECIMALS), layer)
                 if key not in seen and not _near_pad(x, y):
                     seen.add(key)
-                    free_ends.append(key)
+                    (joints if _joint(pi) else free_ends).append(key)
+
+    # A group whose only open points are layer joints (pad -> via -> pad,
+    # nothing dangling) keeps its old answer rather than none.
+    if not free_ends:
+        free_ends = joints
 
     # Sort: clusters are walked in `members` insertion order, which follows the
     # order segments sit in the board, so the free-end LIST order was
